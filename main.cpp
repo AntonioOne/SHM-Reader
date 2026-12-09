@@ -9,8 +9,9 @@
 //
 // Usage: ShmRgbViewer [--range <lo> <hi>] [--no-flip] [--scale <factor>] [key ...]
 //        Without explicit keys, all keys in the range are monitored.
-// Click "Save" (bottom-right of a window) to save that frame; keys: q/ESC quit, f toggle vertical
-// flip, s save the current frame of every window.
+// Buttons at the bottom-right of a window: "JPEG" saves the displayed frame, "BIN" saves the raw
+// image bytes from shared memory. Keys: q/ESC quit, f toggle vertical flip, j / b / s save JPEG /
+// BIN / both for every window.
 // Only one instance runs at a time (starting again stops the running one); --stop stops it.
 
 #include <sys/ipc.h>
@@ -300,11 +301,15 @@ struct Options {
     bool flip = true;
     double displayScale = 1.0;
     std::string saveDir = ".";
+    int jpegQuality = 95;
 };
 
-// Clickable "Save" button drawn in the bottom-right corner of every window.
-constexpr int kButtonW = 90;
+enum class SaveKind { Jpeg, Bin };
+
+// Clickable buttons drawn in the bottom-right corner of every window: [JPEG] [BIN].
+constexpr int kButtonW = 70;
 constexpr int kButtonH = 30;
+constexpr int kButtonGap = 8;
 constexpr int kButtonMargin = 10;
 
 class Viewer {
@@ -368,9 +373,15 @@ public:
         }
         lastErr_.clear();
 
+        // Keep the message of the displayed frame so BIN saves exactly what is on screen.
+        shownImg_ = *img;
+        shownPixelsOffset_ = size_t(reinterpret_cast<const uint8_t*>(img) - msg_.data()) + sizeof(RDB_IMAGE_t);
+        shownFrameNo_ = c.frameNo;
+        msg_.swap(shownMsg_);
+
         if (opt.flip)
             cv::flip(bgr, bgr, 0);
-        clean_ = bgr.clone(); // full resolution, no overlays: what the Save button writes
+        clean_ = bgr.clone(); // full resolution, no overlays: what the JPEG button writes
         if (opt.displayScale > 0.0 && opt.displayScale != 1.0)
             cv::resize(bgr, bgr, cv::Size(), opt.displayScale, opt.displayScale, cv::INTER_AREA);
 
@@ -403,10 +414,13 @@ public:
         show();
     }
 
-    // Saves the current frame at full resolution without overlays. Returns false if nothing to save.
-    bool save()
+    // JPEG: the displayed frame (full resolution, flipped as shown, without overlays).
+    // BIN:  the image bytes exactly as in shared memory (imgSize bytes after RDB_IMAGE_t; not flipped,
+    //       not converted, row padding kept). Geometry and format are encoded in the file name.
+    // Returns false if nothing to save.
+    bool save(SaveKind kind)
     {
-        if (!windowOpen_ || clean_.empty())
+        if (!windowOpen_ || clean_.empty() || shownMsg_.empty())
             return false;
         if (mkdir(opt_.saveDir.c_str(), 0775) != 0 && errno != EEXIST) {
             std::fprintf(stderr, "Cannot create %s: %s\n", opt_.saveDir.c_str(), std::strerror(errno));
@@ -420,21 +434,37 @@ public:
         localtime_r(&secs, &tm);
         char stamp[32];
         std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm);
-        char name[128];
-        std::snprintf(name, sizeof(name), "shm_%s_frame%u_%s_%03d.png", hexKey(shm_.key).c_str(), lastFrameNo_, stamp, ms);
+        const unsigned stride = shownImg_.height ? shownImg_.imgSize / shownImg_.height : 0;
+        char name[192];
+        if (kind == SaveKind::Jpeg)
+            std::snprintf(name, sizeof(name), "shm_%s_frame%u_%s_%03d.jpg", hexKey(shm_.key).c_str(), shownFrameNo_,
+                          stamp, ms);
+        else
+            std::snprintf(name, sizeof(name), "shm_%s_frame%u_%ux%u_%s_fmt%u_px%u_stride%u_%s_%03d.bin",
+                          hexKey(shm_.key).c_str(), shownFrameNo_, unsigned(shownImg_.width),
+                          unsigned(shownImg_.height), pixelFormatName(shownImg_.pixelFormat),
+                          unsigned(shownImg_.pixelFormat), unsigned(shownImg_.pixelSize), stride, stamp, ms);
         const std::string path = opt_.saveDir + "/" + name;
 
         bool ok = false;
-        try {
-            ok = cv::imwrite(path, clean_);
-        } catch (const cv::Exception& e) {
-            std::fprintf(stderr, "Saving %s failed: %s\n", path.c_str(), e.what());
+        if (kind == SaveKind::Jpeg) {
+            try {
+                ok = cv::imwrite(path, clean_, {cv::IMWRITE_JPEG_QUALITY, opt_.jpegQuality});
+            } catch (const cv::Exception& e) {
+                std::fprintf(stderr, "Saving %s failed: %s\n", path.c_str(), e.what());
+            }
+        } else {
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(shownMsg_.data() + shownPixelsOffset_), shownImg_.imgSize);
+            ok = bool(f);
         }
         if (ok)
             std::fprintf(stderr, "Saved %s\n", path.c_str());
         else
             std::fprintf(stderr, "Saving %s failed\n", path.c_str());
-        feedback_ = ok ? std::string("Saved ") + name : std::string("Save failed");
+        feedback_ = ok ? std::string("Saved ") + (kind == SaveKind::Jpeg ? "JPEG" : "BIN") + " frame " +
+                             std::to_string(shownFrameNo_)
+                       : std::string("Save failed");
         feedbackUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         show();
         return ok;
@@ -450,27 +480,35 @@ public:
     }
 
 private:
-    cv::Rect buttonRect() const
+    cv::Rect buttonRect(SaveKind kind) const
     {
-        return cv::Rect(display_.cols - kButtonW - kButtonMargin, display_.rows - kButtonH - kButtonMargin, kButtonW,
-                        kButtonH);
+        const int binX = display_.cols - kButtonW - kButtonMargin;
+        const int x = kind == SaveKind::Bin ? binX : binX - kButtonGap - kButtonW;
+        return cv::Rect(x, display_.rows - kButtonH - kButtonMargin, kButtonW, kButtonH);
     }
 
-    // Shows the last frame with the Save button (and the save feedback, if any).
+    static void drawButton(cv::Mat& canvas, const cv::Rect& r, const char* label)
+    {
+        cv::rectangle(canvas, r, cv::Scalar(60, 60, 60), cv::FILLED);
+        cv::rectangle(canvas, r, cv::Scalar(230, 230, 230), 1);
+        int base = 0;
+        const cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.6, 1, &base);
+        cv::putText(canvas, label, cv::Point(r.x + (r.width - ts.width) / 2, r.y + (r.height + ts.height) / 2),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    }
+
+    // Shows the last frame with the JPEG/BIN buttons (and the save feedback, if any).
     void show()
     {
         if (!windowOpen_ || display_.empty())
             return;
         cv::Mat canvas = display_.clone();
-        const cv::Rect r = buttonRect();
+        const cv::Rect r = buttonRect(SaveKind::Jpeg);
         if (r.x >= 0 && r.y >= 0) {
-            cv::rectangle(canvas, r, cv::Scalar(60, 60, 60), cv::FILLED);
-            cv::rectangle(canvas, r, cv::Scalar(230, 230, 230), 1);
-            int base = 0;
-            const cv::Size ts = cv::getTextSize("Save", cv::FONT_HERSHEY_SIMPLEX, 0.6, 1, &base);
-            cv::putText(canvas, "Save", cv::Point(r.x + (r.width - ts.width) / 2, r.y + (r.height + ts.height) / 2),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+            drawButton(canvas, r, "JPEG");
+            drawButton(canvas, buttonRect(SaveKind::Bin), "BIN");
             if (!feedback_.empty()) {
+                int base = 0;
                 const cv::Size fs = cv::getTextSize(feedback_, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &base);
                 const cv::Point p(std::max(4, r.x - fs.width - 10), r.y + (r.height + fs.height) / 2);
                 cv::putText(canvas, feedback_, p, cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
@@ -483,8 +521,12 @@ private:
     static void onMouse(int event, int x, int y, int, void* self)
     {
         auto* v = static_cast<Viewer*>(self);
-        if (event == cv::EVENT_LBUTTONDOWN && v->buttonRect().contains(cv::Point(x, y)))
-            v->save();
+        if (event != cv::EVENT_LBUTTONDOWN)
+            return;
+        if (v->buttonRect(SaveKind::Jpeg).contains(cv::Point(x, y)))
+            v->save(SaveKind::Jpeg);
+        else if (v->buttonRect(SaveKind::Bin).contains(cv::Point(x, y)))
+            v->save(SaveKind::Bin);
     }
 
     ShmSegment shm_;
@@ -495,6 +537,10 @@ private:
     bool haveFrame_ = false;
     uint32_t lastFrameNo_ = 0;
     std::vector<uint8_t> msg_;
+    std::vector<uint8_t> shownMsg_; // RDB message of the displayed frame (source of BIN saves)
+    RDB_IMAGE_t shownImg_{};
+    size_t shownPixelsOffset_ = 0;
+    uint32_t shownFrameNo_ = 0;
     cv::Mat clean_;   // last frame, full resolution, as displayed (flipped), without overlays
     cv::Mat display_; // last frame scaled for display, with the info text
     std::string feedback_;
@@ -508,16 +554,20 @@ private:
 void usage(const char* prog)
 {
     std::fprintf(stderr,
-                 "Usage: %s [--range <lo> <hi>] [--no-flip] [--scale <factor>] [--save-dir <dir>] [key ...]\n"
+                 "Usage: %s [--range <lo> <hi>] [--no-flip] [--scale <factor>] [--save-dir <dir>]\n"
+                 "          [--jpeg-quality <1-100>] [key ...]\n"
                  "       %s --stop\n"
                  "  Default: monitor all shared memory keys 0x8100-0x81ff.\n"
                  "  A window opens for each segment carrying RDB images and closes when it disappears.\n"
                  "  --stop  stop the running instance (also when it runs in the background) and exit\n"
                  "  Only one instance runs at a time: starting it again stops the running one first.\n"
-                 "  --save-dir  where the Save button / 's' key write PNG files (default: current directory)\n"
-                 "Click 'Save' (bottom-right of a window) to save that window's current frame at full\n"
-                 "resolution without overlays.\n"
-                 "Keys:  q/ESC quit, f toggle vertical flip, s save the current frame of every window\n",
+                 "  --save-dir      where saved files are written (default: current directory)\n"
+                 "  --jpeg-quality  JPEG quality 1-100 (default 95)\n"
+                 "Buttons (bottom-right of a window):\n"
+                 "  JPEG  save the displayed frame as .jpg (full resolution, without overlays)\n"
+                 "  BIN   save the raw image bytes from shared memory as .bin (not flipped/converted;\n"
+                 "        size, format and row stride are in the file name)\n"
+                 "Keys:  q/ESC quit, f toggle vertical flip, j / b / s save JPEG / BIN / both for every window\n",
                  prog, prog);
 }
 
@@ -549,6 +599,12 @@ int main(int argc, char** argv)
             opt.flip = false;
         } else if (a == "--save-dir" && i + 1 < argc) {
             opt.saveDir = argv[++i];
+        } else if (a == "--jpeg-quality" && i + 1 < argc) {
+            opt.jpegQuality = std::atoi(argv[++i]);
+            if (opt.jpegQuality < 1 || opt.jpegQuality > 100) {
+                usage(argv[0]);
+                return 1;
+            }
         } else if (a == "--scale" && i + 1 < argc) {
             opt.displayScale = std::atof(argv[++i]);
         } else if (a == "--range" && i + 2 < argc) {
@@ -626,9 +682,12 @@ int main(int argc, char** argv)
             break;
         if (k == 'f')
             opt.flip = !opt.flip;
-        if (k == 's')
+        if (k == 'j' || k == 's')
             for (auto& kv : viewers)
-                kv.second->save();
+                kv.second->save(SaveKind::Jpeg);
+        if (k == 'b' || k == 's')
+            for (auto& kv : viewers)
+                kv.second->save(SaveKind::Bin);
     }
 
     viewers.clear();

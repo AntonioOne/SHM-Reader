@@ -26,20 +26,33 @@ cmake --build build
 ./build/ShmRgbViewer 0x08130 0x08142       # only these keys
 ./build/ShmRgbViewer --range 0x8100 0x82ff # custom key range
 ./build/ShmRgbViewer --scale 0.5 --no-flip
-./build/ShmRgbViewer --save-dir ~/captures  # where the Save button writes PNGs
+./build/ShmRgbViewer --save-dir ~/captures  # where saved .jpg/.bin files go
+./build/ShmRgbViewer --jpeg-quality 90      # JPEG quality 1-100 (default 95)
 ```
 
-Keys: `q`/`ESC` quit, `f` toggle vertical flip, `s` save the current frame of every window.
+Keys: `q`/`ESC` quit, `f` toggle vertical flip, `j` / `b` / `s` save JPEG / BIN / both for every window.
 
 ### Saving images
 
-Every window has a **Save** button in its bottom-right corner (kept away from the top-right, where
-ShmFrameTagger draws its counter). Clicking it saves that window's current frame:
+Every window has two buttons in its bottom-right corner (kept away from the top-right, where
+ShmFrameTagger draws its counter):
 
-- full resolution, as displayed (flipped upright), **without** the info text and the button;
-- file name `shm_<key>_frame<VTD frame>_<YYYYmmdd_HHMMSS_mmm>.png`, so repeated clicks never overwrite;
-- written to `--save-dir <dir>` (default: the current directory; created if missing);
-- the path is printed in the terminal and "Saved ..." is shown next to the button for 2 s.
+| Button | Key | Writes |
+|---|---|---|
+| **JPEG** | `j` | The displayed frame: full resolution, flipped as shown, **without** the info text and buttons. |
+| **BIN** | `b` | The image bytes exactly as in shared memory: the `imgSize` bytes that follow `RDB_IMAGE_t`, not flipped, not converted, row padding kept. No header. |
+
+`s` writes both. File names (repeated saves never overwrite):
+
+- `shm_<key>_frame<VTD frame>_<YYYYmmdd_HHMMSS_mmm>.jpg`
+- `shm_<key>_frame<VTD frame>_<W>x<H>_<format>_fmt<id>_px<pixelSize>_stride<bytes>_<YYYYmmdd_HHMMSS_mmm>.bin`
+
+`<format>`/`fmt<id>` are the RDB pixel format, `px` is `pixelSize` from `RDB_IMAGE_t` and `stride` is
+`imgSize / height`, which is what you need to reload the .bin in another tool. The JPEG and BIN of one
+press of `s` come from the same frame.
+
+Files are written to `--save-dir <dir>` (default: the current directory; created if missing). The path is
+printed in the terminal and "Saved JPEG/BIN frame N" is shown next to the buttons for 2 s.
 
 ### Starting and stopping
 
