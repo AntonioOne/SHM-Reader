@@ -54,6 +54,8 @@ press of `s` come from the same frame.
 Files are written to `--save-dir <dir>` (default: the current directory; created if missing). The path is
 printed in the terminal and "Saved JPEG/BIN frame N" is shown next to the buttons for 2 s.
 
+How to test this (offline with a fake producer, and with VTD): see [TESTING.md](TESTING.md).
+
 ### Starting and stopping
 
 - Stop: `q`/`ESC` in a window, Ctrl+C in the terminal, or `./build/ShmRgbViewer --stop`

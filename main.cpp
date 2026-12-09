@@ -200,7 +200,12 @@ const char* pixelFormatName(int fmt)
     case RDB_PIX_FORMAT_RED8:     return "RED8";
     case RDB_PIX_FORMAT_BW_8:     return "BW_8";
     case RDB_PIX_FORMAT_RED16:    return "RED16";
-    default:                      return "?";
+    case RDB_PIX_FORMAT_BW_16:    return "BW_16";
+    case RDB_PIX_FORMAT_RGB_16_F: return "RGB_16_F";
+    case RDB_PIX_FORMAT_RGBA_16_F: return "RGBA_16_F";
+    case RDB_PIX_FORMAT_RGB_32_F: return "RGB_32_F";
+    case RDB_PIX_FORMAT_RGBA_32_F: return "RGBA_32_F";
+    default:                      return "unknown";
     }
 }
 
