@@ -7,8 +7,10 @@
 // Segments are attached with SHM_RDONLY, so this process can never modify the
 // buffer flags (LOCK / TC / IG) or any other content written by the producer.
 //
-// Usage: ShmRgbViewer [--range <lo> <hi>] [--no-flip] [--scale <factor>] [key ...]
+// Usage: ShmRgbViewer [--range <lo> <hi>] [--no-flip] [--scale <factor>] [--yuyv <key>]
+//                     [--label <key>=<text>] [--tile] [key ...]
 //        Without explicit keys, all keys in the range are monitored.
+//        --yuyv decodes that key's image bytes as YUYV422 (Y0 U Y1 V) instead of using the RDB pixel format.
 // Buttons at the bottom-right of a window: "JPEG" saves the displayed frame, "BIN" saves the raw
 // image bytes from shared memory. Keys: q/ESC quit, f toggle vertical flip, j / b / s save JPEG /
 // BIN / both for every window.
@@ -307,7 +309,29 @@ struct Options {
     double displayScale = 1.0;
     std::string saveDir = ".";
     int jpegQuality = 95;
+    std::set<key_t> yuyvKeys;            // decode these keys as YUYV422
+    std::map<key_t, std::string> labels; // window label per key
+    bool tile = false;                   // place windows side by side
 };
+
+// YUYV422 (Y0 U Y1 V) stored in any RDB container (e.g. RGBA8 (W/2)xH or RGB8 W'xH): the image
+// height is the container height and width = imgSize / (2 * height).
+bool yuyvToBgr8(const RDB_IMAGE_t& img, cv::Mat& out, std::string& err)
+{
+    const int h = img.height;
+    if (h == 0 || img.imgSize % (2u * h) != 0) {
+        err = "YUYV422: imgSize " + std::to_string(img.imgSize) + " is not 2 * width * height";
+        return false;
+    }
+    const int w = int(img.imgSize / (2u * h));
+    if (w % 2 != 0) {
+        err = "YUYV422: odd width " + std::to_string(w);
+        return false;
+    }
+    auto* data = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(&img) + sizeof(RDB_IMAGE_t));
+    cv::cvtColor(cv::Mat(h, w, CV_8UC2, data), out, cv::COLOR_YUV2BGR_YUYV);
+    return true;
+}
 
 enum class SaveKind { Jpeg, Bin };
 
@@ -319,9 +343,14 @@ constexpr int kButtonMargin = 10;
 
 class Viewer {
 public:
-    Viewer(key_t key, int shmid, const Options& opt) : title_("SHM " + hexKey(key)), shmid_(shmid), opt_(opt)
+    Viewer(key_t key, int shmid, const Options& opt, int slot)
+        : title_("SHM " + hexKey(key)), shmid_(shmid), opt_(opt), slot_(slot)
     {
         shm_.key = key;
+        const auto label = opt.labels.find(key);
+        if (label != opt.labels.end())
+            label_ = label->second, title_ += "  " + label_;
+        yuyv_ = opt.yuyvKeys.count(key) > 0;
     }
     ~Viewer() { close(); }
 
@@ -370,7 +399,7 @@ public:
 
         cv::Mat bgr;
         std::string err;
-        if (!toBgr8(*img, bgr, err)) {
+        if (!(yuyv_ ? yuyvToBgr8(*img, bgr, err) : toBgr8(*img, bgr, err))) {
             if (err != lastErr_)
                 std::fprintf(stderr, "[%s] frame %u: %s\n", hexKey(shm_.key).c_str(), c.frameNo, err.c_str());
             lastErr_ = err;
@@ -399,10 +428,11 @@ public:
             fpsStart_ = now;
         }
 
-        char text[160];
-        std::snprintf(text, sizeof(text), "%s  frame %u  t=%.3fs  %ux%u %s  %.1f fps",
-                      hexKey(shm_.key).c_str(), c.frameNo, c.simTime, unsigned(img->width),
-                      unsigned(img->height), pixelFormatName(img->pixelFormat), fps_);
+        char text[200];
+        const std::string fmt = yuyv_ ? "YUYV422" : pixelFormatName(img->pixelFormat);
+        std::snprintf(text, sizeof(text), "%s%s%s  frame %u  %dx%d %s  %.1f fps", label_.c_str(),
+                      label_.empty() ? "" : "  ", hexKey(shm_.key).c_str(), c.frameNo, clean_.cols, clean_.rows,
+                      fmt.c_str(), fps_);
         cv::putText(bgr, text, cv::Point(8, 20), cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 3,
                     cv::LINE_AA);
         cv::putText(bgr, text, cv::Point(8, 20), cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 255, 0), 1,
@@ -411,6 +441,8 @@ public:
         if (!windowOpen_) {
             cv::namedWindow(title_, cv::WINDOW_AUTOSIZE);
             cv::setMouseCallback(title_, &Viewer::onMouse, this);
+            if (opt.tile)
+                cv::moveWindow(title_, 10 + (slot_ % 4) * (bgr.cols + 60), 60 + (slot_ / 4) * (bgr.rows + 90));
             windowOpen_ = true;
             std::fprintf(stderr, "[%s] window opened (%ux%u %s)\n", hexKey(shm_.key).c_str(),
                          unsigned(img->width), unsigned(img->height), pixelFormatName(img->pixelFormat));
@@ -538,6 +570,9 @@ private:
     std::string title_;
     int shmid_ = -1;
     const Options& opt_;
+    int slot_ = 0;
+    std::string label_;
+    bool yuyv_ = false;
     bool windowOpen_ = false;
     bool haveFrame_ = false;
     uint32_t lastFrameNo_ = 0;
@@ -568,6 +603,9 @@ void usage(const char* prog)
                  "  Only one instance runs at a time: starting it again stops the running one first.\n"
                  "  --save-dir      where saved files are written (default: current directory)\n"
                  "  --jpeg-quality  JPEG quality 1-100 (default 95)\n"
+                 "  --yuyv <key>    decode this key as YUYV422 (Y0 U Y1 V) in any container (repeatable)\n"
+                 "  --label <key>=<text>  label shown in the window title and info line (repeatable)\n"
+                 "  --tile          place the windows side by side (4 per row)\n"
                  "Buttons (bottom-right of a window):\n"
                  "  JPEG  save the displayed frame as .jpg (full resolution, without overlays)\n"
                  "  BIN   save the raw image bytes from shared memory as .bin (not flipped/converted;\n"
@@ -610,6 +648,19 @@ int main(int argc, char** argv)
                 usage(argv[0]);
                 return 1;
             }
+        } else if (a == "--yuyv" && i + 1 < argc && parseKey(argv[i + 1], v)) {
+            opt.yuyvKeys.insert(static_cast<key_t>(v));
+            ++i;
+        } else if (a == "--label" && i + 1 < argc) {
+            const std::string kv = argv[++i];
+            const auto eq = kv.find('=');
+            if (eq == std::string::npos || !parseKey(kv.substr(0, eq).c_str(), v)) {
+                usage(argv[0]);
+                return 1;
+            }
+            opt.labels[static_cast<key_t>(v)] = kv.substr(eq + 1);
+        } else if (a == "--tile") {
+            opt.tile = true;
         } else if (a == "--scale" && i + 1 < argc) {
             opt.displayScale = std::atof(argv[++i]);
         } else if (a == "--range" && i + 2 < argc) {
@@ -668,7 +719,9 @@ int main(int argc, char** argv)
             for (const auto& seg : segments) {
                 if (!wanted(seg.first) || viewers.count(seg.first))
                     continue;
-                std::unique_ptr<Viewer> v(new Viewer(seg.first, seg.second, opt));
+                const int slot = explicitKeys.empty() ? int(viewers.size())
+                                                      : int(std::distance(explicitKeys.begin(), explicitKeys.find(seg.first)));
+                std::unique_ptr<Viewer> v(new Viewer(seg.first, seg.second, opt, slot));
                 if (v->attach())
                     viewers[seg.first] = std::move(v);
             }

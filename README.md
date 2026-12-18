@@ -28,7 +28,16 @@ cmake --build build
 ./build/ShmRgbViewer --scale 0.5 --no-flip
 ./build/ShmRgbViewer --save-dir ~/captures  # where saved .jpg/.bin files go
 ./build/ShmRgbViewer --jpeg-quality 90      # JPEG quality 1-100 (default 95)
+./build/ShmRgbViewer --yuyv 0x8133 0x8131 0x8133  # decode 0x8133 as YUYV422
+./build/ShmRgbViewer --label 0x8131="01 RGB" --label 0x8132="02 Flip" --tile 0x8131 0x8132
 ```
+
+- `--yuyv <key>` (repeatable): decode that key's image bytes as YUYV422 (Y0 U Y1 V) instead of using the
+  RDB pixel format. Use it when the IG packs YUYV into an RGB8/RGBA8 container (e.g. a post-processing
+  step with a `(W/2) x H` GL_RGBA8 RTT): the image height is the container height and the width is
+  `imgSize / (2 * height)`. Saved JPEGs are the decoded picture, saved BINs the YUYV bytes.
+- `--label <key>=<text>` (repeatable): text shown in the window title and the info line.
+- `--tile`: place the windows side by side (4 per row, in the order of the keys on the command line).
 
 Keys: `q`/`ESC` quit, `f` toggle vertical flip, `j` / `b` / `s` save JPEG / BIN / both for every window.
 
